@@ -1,301 +1,301 @@
-# epivar — enhanced variant shortlist from genetic + epigenetic evidence
+<p align="center">
+  <img src="assets/epivar-logo.svg" alt="EpiVar — connect genetic variants with epigenetic evidence" width="360">
+</p>
 
-`epivar` is a thin orchestration wrapper over two existing ClawBio skills. It runs them
-unchanged, then joins their outputs:
+<h1 align="center">EpiVar</h1>
+
+<p align="center">
+  An evidence-aware workflow for connecting genetic variants with differential methylation.
+</p>
+
+<p align="center">
+  <a href="EpiVar%20team%20ClawBio.pdf">Team presentation</a>
+  · Research and educational use only
+</p>
+
+EpiVar brings together an annotated variant call set and case/control methylation
+results to produce an **enhanced variant shortlist**. It orchestrates two existing
+ClawBio skills and joins their outputs by genomic proximity and gene names; it does
+not replace either skill or reinterpret their findings.
+
+> **Important:** EpiVar does not calculate DMR statistics, make clinical
+> classifications, or produce a combined score or causal claim. Its evidence
+> categories describe proximity and shared gene names only. It is not a medical
+> device and must not be used for diagnosis, prognosis, or treatment decisions.
+
+## Contents
+
+- [Quick start](#quick-start)
+- [Requirements and installation](#requirements-and-installation)
+- [How EpiVar works](#how-epivar-works)
+- [Run on your data](#run-on-your-data)
+- [Outputs](#outputs)
+- [Interpret results responsibly](#interpret-results-responsibly)
+- [Tests](#tests)
+- [Troubleshooting](#troubleshooting)
+- [Limitations](#limitations)
+
+## Quick start
+
+From the ClawBio checkout root, after installing this repository at
+`skills/epivar/` and making the `clinical-variant-prioritizer` skill available:
+
+```bash
+uv run python skills/epivar/epivar.py --demo --output /tmp/epivar-demo
+```
+
+The demo uses seeded synthetic data: three controls, three cases, five synthetic
+variants, and a synthetic clinical panel. If the differential-methylation skill or
+metilene3 is unavailable, **demo mode only** uses a bundled, hand-constructed DMR
+table and marks the report `DEMO FALLBACK`. This fallback is not metilene3 output.
+Real runs fail with an actionable message instead of using synthetic results.
+The upstream prioritizer skill itself is not bundled. To smoke-test integration
+without it, add `--no-prioritizer`; the resulting shortlist will not include
+clinical prioritization. The ClawBio runtime is still required for report and
+reproducibility output.
+
+The expected shortlist has five rows, in this order:
+
+| Variant | Prioritizer result | Epigenetic evidence |
+|---|---|---|
+| `EPI_VAR_2` | Affected | Within 100 bp |
+| `EPI_VAR_1` | Actionable | Shared `GENE_A`, overlapping DMR |
+| `EPI_VAR_3` | Benign | Shared `GENE_A`, 24,500 bp away |
+| `EPI_SV_1` | Not eligible for the prioritizer (structural variant) | Shared gene and within window |
+| `EPI_VAR_4` | Not in the clinical panel | No epigenetic support |
+
+## Requirements and installation
+
+- Python 3.12 or newer and the ClawBio runtime.
+- The ClawBio `differential-methylation` and `clinical-variant-prioritizer` skills.
+- `metilene3` for real methylation analysis (Linux, WSL, or macOS; requires `gcc`
+  and `make`).
+
+EpiVar's orchestration uses the Python standard library; report and
+reproducibility output use helpers from the ClawBio runtime. The test suite also
+needs `pytest` and `hypothesis`; `environment.yml` provides a Conda environment
+for them.
+
+Clone ClawBio, install this repository as its `epivar` skill, and install the
+runtime dependencies:
+
+```bash
+git clone https://github.com/ClawBio/ClawBio.git
+cd ClawBio
+git clone https://github.com/muaiz/epivar.git skills/epivar
+uv sync
+```
+
+Place the `differential-methylation` skill at
+`skills/differential-methylation/`, or set `EPIVAR_DM_DIR` / pass `--dm-dir`.
+The prioritizer is expected at `skills/clinical-variant-prioritizer/` or can be
+selected with `--prioritizer-dir`. The prioritizer checkout does **not** include a
+clinical panel; provide one with `--panel`. The demo includes a synthetic panel.
+
+Build metilene3 separately and configure its location:
+
+```bash
+git clone https://github.com/zzhu1372/metilene3.git ~/metilene3
+cd ~/metilene3 && make
+export METILENE3_DIR=~/metilene3
+```
+
+Alternatively, create the Python test environment with Conda from this repository:
+
+```bash
+conda env create -f environment.yml
+```
+
+## How EpiVar works
 
 ```mermaid
 flowchart LR
-    M[Methylation data<br/>cases vs controls] --> DM[differential-methylation<br/>QC + metilene3 + DMR annotation]
-    V[Genetic variants<br/>annotated VCF, SnpEff ANN] --> CVP[clinical-variant-prioritizer<br/>panel screening + clinical prioritisation]
-    DM -->|dmrs_annotated.tsv| INT[Multi-omics integration<br/>variant-DMR-gene association]
+    M[Methylation data<br/>cases vs controls] --> DM[differential-methylation<br/>QC, DMR calling and annotation]
+    V[Annotated VCF<br/>SnpEff ANN] --> CVP[clinical-variant-prioritizer<br/>panel screening]
+    DM -->|dmrs_annotated.tsv| INT[Integration<br/>position and gene joins]
     CVP -->|findings.json| INT
     INT --> OUT[Enhanced variant shortlist<br/>genetic + epigenetic evidence]
 ```
 
-Plain-text version:
+1. **Methylation:** EpiVar calls `differential-methylation` through its CLI.
+2. **Variant prioritization:** it submits eligible VCF variants to the
+   prioritizer's public `api.run(genotypes, options)` interface in a subprocess.
+3. **Integration:** it associates every input variant with DMRs by genomic
+   distance and exact gene-symbol matches.
+4. **Reporting:** it writes the shortlist, run report, machine-readable result,
+   and reproducibility files.
 
-```text
-methylation (cases/controls) --> differential-methylation --> dmrs_annotated.tsv --\
-                                                                                    +--> integration --> enhanced_shortlist.tsv
-annotated VCF ---------------> clinical-variant-prioritizer --> findings.json  ----/        (window + shared genes)
-```
+### Data and join contract
 
-**What epivar does NOT do.** It computes no DMR statistics, makes no clinical
-classification, invents no combined score, probability or pathogenicity call, and makes
-no causal or actionability claim. Evidence categories are descriptive labels for
-co-location and shared gene names — nothing more. Research and educational use only;
-not a medical device.
+- `differential-methylation` supplies `dmrs_annotated.tsv` with
+  `chr, start, end, length_cpgs, meandiffabs, fdr_kwt, genes`, plus QC and report
+  files. EpiVar does not calculate DMR statistics.
+- The prioritizer accepts a mapping of variant ID to diploid genotype, not a VCF.
+  Its findings and ranking are retained unchanged. Variants it cannot screen
+  (including structural variants, multi-allelic records, or records missing an ID
+  or genotype) remain in the shortlist with a reason.
+- VCF positions are 1-based inclusive; DMR coordinates are BED-style 0-based
+  half-open. EpiVar converts variants to 0-based half-open intervals before
+  intersecting. A VCF `POS` equal to a DMR's 0-based `start` is one base away, not
+  an overlap. Distance `0` means overlap; `1` means adjacent.
+- Gene matching compares SnpEff `ANN` gene symbols (excluding
+  `intergenic_region`) with annotated DMR gene names. Matching is exact, so aliases
+  may not match.
+- All input coordinates must use the same genome build. `--genome-build` records
+  the build but cannot verify it; mismatched builds can produce incorrect joins.
 
----
+## Run on your data
 
-## 1. How the pieces connect (data contract)
+### Input formats
 
-### differential-methylation (upstream skill 1, called via its CLI)
-
-- Runner: `differential_methylation.py` with `--matrix/--input --groups` (matrix mode),
-  `--a/--b/--names` (bedMethyl pair mode), `--genes`, `--flank`, `--min-cov`,
-  `--chroms`, `--metilene3-dir`, `--exploratory`, `-o/--output`, `--demo`.
-- Output epivar consumes: `dmrs_annotated.tsv` with columns
-  `chr, start, end, length_cpgs, meandiffabs, fdr_kwt, genes` (genes `;`-separated,
-  flank-only hits suffixed `(near)`), plus `qc.json` (used to detect no-replicate
-  exploratory runs) and `report.md`.
-- Exit codes (propagated by epivar): `0` ok, `2` bad input, `3` refused — no
-  replicates, `4` metilene3 not found, `5` metilene3 failed.
-
-### clinical-variant-prioritizer (upstream skill 2, called via its Python API)
-
-- **It has no CLI and does not read VCFs.** Its public interface is
-  `api.run(genotypes, options)` where `genotypes` is `{rsid_or_variant_id: "CT", ...}`
-  and `options={"panel_path": ...}` selects the clinical panel JSON. epivar runs it in
-  a subprocess through a small adapter (`epivar_prioritizer_runner.py`) that imports
-  `api.py` unchanged.
-- **The checkout ships no `data/clinical_panel.json`**, so a panel must be supplied
-  with `--panel` (the demo bundles a synthetic one). Without a panel epivar fails with
-  the available options; it never fabricates prioritisation.
-- Output epivar consumes: `findings` — a ranked list whose entries carry
-  `id, rsid, gene, hgvs_c, hgvs_p, consequence, clinvar_significance, clinvar_review,
-  clinvar_id, gnomad_af, vep, condition, inheritance, panels, source, genotype,
-  zygosity, category, priority, rationale`. These columns go into the shortlist
-  **unchanged**; the shortlist is sorted by the prioritizer's own order
-  (`priority`, then gene) first.
-
-### Join keys and coordinate conventions
-
-- **Position join**: VCF `POS`/`END` are 1-based inclusive; the DMR table uses
-  BED-style 0-based half-open `[start, end)`. epivar converts the variant once to
-  0-based half-open `[POS-1, max(END, POS))` and intersects. Consequences:
-  a variant whose 1-based `POS` equals the DMR's 0-based `start` is **1 bp away, not
-  overlapping**; distance 0 = overlap, 1 = adjacent (bedtools `closest` convention).
-- **Gene join**: SnpEff `ANN` gene symbols (field 4; `intergenic_region` excluded)
-  vs the DMR's annotated gene names (BED column 4; `(near)` suffix stripped).
-  Matching is by exact symbol — aliases are missed.
-- **Genome build**: all inputs (matrix/bedMethyl, VCF, gene BED) must share one
-  build. epivar **requires** a `--genome-build` statement and records it, but cannot
-  verify it. A build mismatch silently produces wrong joins — this is on you.
-
-### Structural variants: the documented fallback
-
-The prioritizer's genotype-dict interface can only screen biallelic SNVs with an
-ID and a diploid genotype. Sniffles2 structural variants (symbolic ALT, SVTYPE),
-multi-allelic sites, records without an ID or GT **cannot be clinically prioritised
-by clinical-variant-prioritizer**. epivar does not silently drop them: integration
-runs directly on the annotated VCF, and such rows appear in the shortlist with
-`clinical_prioritizer_status = "not_prioritised by clinical-variant-prioritizer
-(<reason>)"` and empty prioritizer columns, sorted after the prioritised rows.
-
----
-
-## 2. Requirements and install
-
-- **Python** ≥ 3.12 (ClawBio's floor). epivar itself is standard-library only; the
-  reproducibility helpers come from the ClawBio repo (`clawbio.common`).
-- **ClawBio repo + the two upstream skills**:
-
-  ```bash
-  git clone https://github.com/ClawBio/ClawBio.git && cd ClawBio
-  curl -LsSf https://astral.sh/uv/install.sh | sh   # or: brew install uv
-  uv sync
-  # clinical-variant-prioritizer ships in skills/clinical-variant-prioritizer/.
-  # differential-methylation: place its folder at skills/differential-methylation/
-  # (or next to the ClawBio checkout, or point --dm-dir / $EPIVAR_DM_DIR at it).
-  ```
-
-- **metilene3** (needed by the methylation stage; Linux, WSL or macOS — it needs
-  `gcc` and `make`):
-
-  ```bash
-  git clone https://github.com/zzhu1372/metilene3.git ~/metilene3
-  cd ~/metilene3 && make
-  export METILENE3_DIR=~/metilene3     # or pass --metilene3-dir
-  ```
-
-- **Conda alternative** for the Python side: `conda env create -f environment.yml`
-  (in this folder), then install metilene3 as above.
-
-## 3. Quick start (demo)
-
-```bash
-uv run python skills/epivar/epivar.py --demo --output /tmp/epivar-demo
-# or, through the runner:
-uv run python clawbio.py run epivar --demo
-```
-
-Runs in well under 30 s on synthetic, seeded data (3 controls vs 3 cases, one
-planted DMR on toy chr22 coordinates, 5 synthetic variants, synthetic panel).
-Expected output files: `enhanced_shortlist.tsv`, `report.md`, `result.json`,
-`integration/links.tsv`, `prioritizer/{genotypes,findings}.json`,
-`methylation/` (when the methylation stage ran), `reproducibility/{commands.sh,
-environment.yml, checksums.sha256}`.
-
-A correct demo shortlist has 5 rows in this order:
-
-| variant | status | prioritizer category | evidence_category |
-|---|---|---|---|
-| EPI_VAR_2 | prioritised | affected | within_window (100 bp) |
-| EPI_VAR_1 | prioritised | actionable | shared_gene+within_window (GENE_A, distance 0) |
-| EPI_VAR_3 | prioritised | benign | shared_gene_only (GENE_A, 24500 bp) |
-| EPI_SV_1 | not_prioritised by clinical-variant-prioritizer (structural variant) | — | shared_gene+within_window |
-| EPI_VAR_4 | not_prioritised (not in clinical panel) | — | — (epigenetic_support = no) |
-
-If metilene3 or the differential-methylation skill is missing, **demo mode only**
-falls back to the bundled hand-constructed demo DMR table and the report says
-`DEMO FALLBACK` prominently. A real run fails instead (exit 4 / 7).
-
-## 4. Running on real data
-
-**Input formats**
-
-- *Methylation matrix* (`--methylation` + `--groups`): TSV `chr  pos  sample1 ...`,
-  methylation as fractions 0–1 (values > 1 are rejected upstream), `.` for missing,
-  sorted by position. `--groups` is `ID<TAB>Group` with IDs matching matrix columns
+- **Methylation matrix:** TSV with `chr`, `pos`, then one column per sample.
+  Values are fractions from 0 to 1; `.` denotes missing data. Supply a
+  `--groups` TSV containing `ID<TAB>Group`, with IDs matching matrix headers
   exactly.
-- *bedMethyl pair mode* (`--a/--b/--names`): two modkit bedMethyl files (column 10 =
-  valid coverage, column 11 = percent modified); sites with coverage < `--min-cov`
-  (default 10) in either file are dropped. One sample per group ⇒ no replicates ⇒
-  you must pass `--exploratory` and the whole shortlist is flagged.
-- *Annotated VCF* (`--vcf`, optionally `.gz`): SnpEff `ANN` field for gene names;
-  SNVs and/or Sniffles2-style SVs (`SVTYPE`, `END`); first sample's GT is used.
-- *Gene BED* (`--genes`): `chr  start  end  name`, same build as everything else.
-- *Clinical panel* (`--panel`): clinical-variant-prioritizer panel JSON.
+- **bedMethyl pair:** use `--a`, `--b`, and `--names`. Column 10 is valid coverage
+  and column 11 is percent modified; sites below `--min-cov` (default 10) in
+  either file are dropped. With one sample per group, pass `--exploratory`.
+- **Annotated VCF:** supply `--vcf` (optionally gzipped), with SnpEff `ANN` gene
+  annotations. SNVs and Sniffles2-style structural variants are supported;
+  EpiVar uses the first sample's genotype.
+- **Gene BED:** optional `--genes` file with `chr, start, end, name`, on the same
+  genome build as the other inputs.
+- **Clinical panel:** supply `--panel` with a panel JSON supported by the
+  clinical-variant-prioritizer.
 
-**Worked command**
+### Example
 
 ```bash
 uv run python skills/epivar/epivar.py \
   --methylation cohort_matrix.tsv --groups samples_groups.tsv \
-  --vcf sniffles2_snpeff.vcf.gz --genes genes_grch38.bed \
+  --vcf annotated.vcf.gz --genes genes_grch38.bed \
   --genome-build GRCh38 --panel my_panel.json \
   --window 10000 --output results/epivar_run1
 ```
 
-**Runtime expectations**: epivar's own work (VCF parsing + integration) is seconds
-even for large VCFs; total runtime is dominated by metilene3 on the methylation
-matrix (minutes for a chromosome, longer genome-wide). **Test one chromosome
-first**: add `--chroms chr22` (restricts both the methylation stage and the VCF)
-and check the report before a genome-wide run.
+Start with one chromosome (`--chroms chr22`) and review the report before running
+genome-wide. EpiVar's parsing and integration usually take seconds; methylation
+analysis can take minutes or longer.
 
-## 5. Output reference
-
-| File | Content |
-|---|---|
-| `enhanced_shortlist.tsv` | One row per VCF variant (never fewer) — columns below |
-| `report.md` | Stages, parameters, prioritizer summary, integration counts, top-10 table, caveats |
-| `result.json` | `status/ok`, summary (counts per category, exploratory flag, genome build, stages) and the full shortlist |
-| `methylation/` | differential-methylation's complete own output (its report, qc.json, dmrs.bed, …) |
-| `prioritizer/genotypes.json` | Exactly what was submitted to the prioritizer |
-| `prioritizer/findings.json` | The prioritizer's unmodified `api.run()` result |
-| `prioritizer/prioritizer.log` | Adapter stdout/stderr |
-| `integration/links.tsv` | Every variant-DMR link (a variant can have several); the shortlist keeps the best |
-| `reproducibility/commands.sh` | Portable replay script (`bash reproducibility/commands.sh`) |
-| `reproducibility/environment.yml` | Conda environment for the run |
-| `reproducibility/checksums.sha256` | `cd <output_dir> && sha256sum -c reproducibility/checksums.sha256` |
-
-**Every column of `enhanced_shortlist.tsv`:**
-
-| Column | Meaning |
-|---|---|
-| `chr, pos, end` | VCF CHROM, POS (1-based), END (1-based inclusive; = pos for SNVs) |
-| `variant_id` | VCF ID (rsid or caller id) |
-| `ref, alt, svtype` | VCF REF/ALT and INFO SVTYPE (empty for SNVs) |
-| `variant_genes` | Gene symbols from SnpEff ANN (`;`-separated) |
-| `clinical_prioritizer_status` | `prioritised`, or `not_prioritised …` with the exact reason (SV, no panel entry, no GT, skipped stage) |
-| `rsid … rationale` (19 columns) | clinical-variant-prioritizer's finding fields, **unchanged**: `rsid, gene, hgvs_c, hgvs_p, consequence, clinvar_significance, clinvar_review, clinvar_id, gnomad_af, vep, condition, inheritance, panels, source, genotype, zygosity, category, priority, rationale`. Empty when not prioritised |
-| `dmr_region` | Best-linked DMR as `chr:start-end` (0-based start, as in dmrs_annotated.tsv) |
-| `dmr_meandiffabs, dmr_fdr` | That DMR's metilene3 statistics, verbatim |
-| `dmr_genes` | The DMR's annotated genes (flank hits included, `(near)` stripped) |
-| `distance_bp` | 0 = overlap, 1 = adjacent, else gap in bp; empty if no link |
-| `shared_genes` | Gene symbols present in both the variant's ANN and the DMR annotation |
-| `evidence_category` | `shared_gene+within_window` / `within_window` / `shared_gene_only` — descriptive only |
-| `epigenetic_support` | `yes` if any DMR link exists, else `no` |
-| `exploratory` | `yes` when the methylation comparison had no replicates — those DMR statistics are not valid |
-
-Sort order: prioritised rows first in the prioritizer's own order (`priority`,
-gene), then non-prioritised rows; within ties, by evidence category then distance.
-Genetic evidence is **never** re-ranked by the epigenetic columns.
-
-## 6. How to test
+To run through ClawBio after installing EpiVar as a skill:
 
 ```bash
-# Unit + orchestration + end-to-end tests (metilene3 always stubbed; see the
-# test file header for exactly what is stubbed vs real)
-uv run pytest skills/epivar/tests/ -v
-
-# Demo
-uv run python skills/epivar/epivar.py --demo --output /tmp/epivar-demo
-
-# SKILL.md validation (needs the clawbio / agentskills tooling)
-clawbio validate skills/epivar/
-# in-repo equivalent used by CI:
-agentskills validate skills/epivar
+python clawbio.py run epivar --demo
 ```
 
-**Manual checklist for a first real run**
+### Useful options
 
-1. State the genome build (`--genome-build`) and confirm matrix, VCF and gene BED
-   all use it.
-2. Run on one chromosome first: `--chroms chr22`.
-3. Open `methylation/report.md`: QC sane? replicate guard silent? DMR count plausible?
-4. Open `prioritizer/genotypes.json`: are the expected rsids/ids and genotypes there?
-5. Check `report.md` stages table — every stage `ok`, no `DEMO FALLBACK`, no
-   EXPLORATORY banner (unless intended).
-6. Spot-check 2–3 shortlist rows against `integration/links.tsv` and the raw VCF.
-7. Verify the bundle: `cd <out> && sha256sum -c reproducibility/checksums.sha256`.
-
-## 7. Interpreting results responsibly
-
-- `shared_gene+within_window` means: the variant lies within `--window` bp of a DMR
-  **and** shares a gene symbol with its annotation. It does **not** mean the variant
-  is pathogenic, causal, regulatory or clinically actionable.
-- `within_window` is proximity only; `shared_gene_only` is a name match at any
-  distance (including a whole chromosome away). Both are hypothesis generators.
-- The clinical columns mean exactly what clinical-variant-prioritizer says they
-  mean — a panel screen, not a diagnosis; confirm any finding in an accredited
-  clinical assay.
-- `exploratory = yes`: the methylation comparison had **no replicates**; metilene3's
-  p-values/FDR are not valid and DMR evidence marks candidates only. Never quote
-  such rows as findings.
-- There is deliberately no combined score. If you need one, that is a modelling
-  decision for a human analyst, outside this skill's boundary.
-
-## 8. Troubleshooting
-
-| Symptom | Cause / fix |
+| Option | Purpose |
 |---|---|
-| exit 4, "metilene3 not found" | Build it (`git clone https://github.com/zzhu1372/metilene3.git && make`) and pass `--metilene3-dir` or set `METILENE3_DIR`. |
-| exit 7, "differential-methylation skill not found" | Put the skill folder at `skills/differential-methylation/` or next to the ClawBio checkout, or pass `--dm-dir` / set `EPIVAR_DM_DIR`. |
-| exit 2, "no clinical panel" | The prioritizer checkout ships no panel. Pass `--panel panel.json`, or `--skip-variants <previous run>`, or `--no-prioritizer`. |
-| exit 3, "refused … no replicates" | One sample per group. Get replicates, or accept candidate-only output with `--exploratory`. |
-| exit 2, "group IDs must match matrix columns" | `samples_groups.tsv` IDs differ from matrix header names — fix the IDs (exact match, case-sensitive). |
-| Empty DMR table / empty evidence columns | Few samples or strict thresholds upstream commonly yield 0 DMRs; check `methylation/report.md` and metilene3.log. The shortlist still contains every variant. |
-| Genome build mismatch (joins look absurd: everything `shared_gene_only`, distances huge) | Lift over or re-annotate so matrix, VCF and BED share one build; epivar cannot detect this for you. |
-| SV VCF "not accepted by the prioritizer" | Expected: SVs are structurally outside its genotype-dict interface. They stay in the shortlist as `not_prioritised …` rows (section 1). |
-| macOS: metilene3 `make` fails with missing compiler | `xcode-select --install`, then `make` again. |
-| Windows | metilene3 needs gcc/make (use WSL). epivar itself and the tests run natively. |
+| `--window` | Maximum distance for a proximity link (default: 10,000 bp) |
+| `--flank` | Passed to differential-methylation (default: 2,000 bp) |
+| `--chroms` | Restrict both stages to comma-separated chromosomes |
+| `--exploratory` | Permit no-replicate methylation analysis; results are flagged |
+| `--skip-methylation DIR` | Reuse a prior methylation output directory |
+| `--skip-variants DIR` | Reuse prior prioritizer findings |
+| `--no-prioritizer` | Skip clinical prioritization |
+| `--dm-dir`, `--prioritizer-dir` | Select upstream skill directories |
+| `--metilene3-dir` | Select the metilene3 installation |
 
-## 9. Limitations and next steps
+Exit codes: `0` success, `2` invalid input, `3` methylation refused due to no
+replicates, `4` metilene3 missing, `5` metilene3 failed, `6` prioritizer failed,
+`7` upstream skill missing.
 
-**Limitations**
+## Outputs
 
-- Everything statistical/clinical is inherited from the upstream skills — including
-  their limitations (metilene3's model; the panel's coverage: a variant absent from
-  the panel is "not prioritised", not "benign").
-- Gene matching is exact-symbol; aliases/synonyms are missed.
-- First sample's genotype only; no trio/multi-sample logic; no phasing.
-- The prioritizer keys on VCF IDs: variants without an rsid/stable id in the ID
-  column cannot be screened even if they are on the panel.
-- Genome build is stated, never verified.
-- The `--demo` fallback DMR table is hand-constructed, not metilene3 output (and is
-  labelled as such).
+| Path | Contents |
+|---|---|
+| `enhanced_shortlist.tsv` | One row per VCF variant, including variants not prioritized |
+| `report.md` | Stages, parameters, summaries, top results, and caveats |
+| `result.json` | Structured summary and full shortlist |
+| `methylation/` | Differential-methylation outputs (when that stage runs) |
+| `prioritizer/genotypes.json` | Genotypes submitted to the prioritizer |
+| `prioritizer/findings.json` | Unmodified prioritizer result |
+| `prioritizer/prioritizer.log` | Prioritizer adapter output |
+| `integration/links.tsv` | All variant-DMR links; the shortlist retains the best link |
+| `reproducibility/` | Replay command, Conda environment, and SHA-256 checksums |
 
-**Next steps**
+The shortlist includes the original prioritizer fields
+(`rsid, gene, hgvs_c, hgvs_p, consequence, clinvar_significance, clinvar_review,
+clinvar_id, gnomad_af, vep, condition, inheritance, panels, source, genotype,
+zygosity, category, priority, rationale`) and these integration fields:
 
-- Replace exact gene-symbol matching with an alias-aware lookup.
-- Support position-based panel matching (chr:pos:ref:alt) once the prioritizer
-  grows such keys, removing the VCF-ID dependency.
-- Optional annotation of shortlist rows with the DMR's direction of change.
-- Multi-sample VCF support (per-sample shortlists).
+| Field | Meaning |
+|---|---|
+| `variant_genes` | Gene symbols extracted from SnpEff `ANN` |
+| `clinical_prioritizer_status` | Prioritized status or the reason it was not |
+| `dmr_region` | Best-linked DMR (`chr:start-end`, 0-based start) |
+| `dmr_meandiffabs`, `dmr_fdr` | DMR statistics as supplied by the upstream skill |
+| `dmr_genes` | DMR gene annotations, with `(near)` suffix removed |
+| `distance_bp` | 0 = overlap; 1 = adjacent; otherwise distance in base pairs |
+| `shared_genes` | Exact gene symbols present in both annotations |
+| `evidence_category` | `shared_gene+within_window`, `within_window`, or `shared_gene_only` |
+| `epigenetic_support` | `yes` if a DMR link exists; otherwise `no` |
+| `exploratory` | `yes` when methylation analysis had no replicates |
 
----
+Prioritized rows retain the prioritizer's order (`priority`, then gene); epigenetic
+evidence does not re-rank genetic findings. Non-prioritized variants are kept and
+sorted after prioritized rows.
 
-*ClawBio is a research tool. Not a medical device. No real patient data anywhere in
-this skill, its demo or its tests.*
+## Interpret results responsibly
+
+- `shared_gene+within_window` means the variant is within the configured distance
+  of a DMR and shares a gene symbol with its annotation. It does **not** establish
+  pathogenicity, causality, regulation, or clinical actionability.
+- `within_window` describes proximity only. `shared_gene_only` can refer to a
+  match at any distance, even far away on the same chromosome.
+- Prioritizer fields report what the upstream panel-screening method returned;
+  they are not a diagnosis. Confirm clinical findings through appropriate
+  accredited testing and qualified professionals.
+- An `exploratory = yes` result had no biological replicates. Its DMR statistics
+  are not valid for inferential claims; treat the output as candidate-generating
+  only.
+- There is intentionally no combined score, probability, or pathogenicity call.
+
+## Tests
+
+From the ClawBio checkout root:
+
+```bash
+uv run pytest skills/epivar/tests/ -q
+```
+
+Run tests with this repository installed at `skills/epivar/` and the
+`clinical-variant-prioritizer` skill available, as described above.
+
+The tests exercise EpiVar's orchestration, VCF parsing, integration, shortlist,
+and report. metilene3 is stubbed; tests that need the real
+differential-methylation skill are skipped when it is unavailable. The end-to-end
+demo uses synthetic data and a synthetic panel.
+
+## Troubleshooting
+
+| Symptom | Likely cause and remedy |
+|---|---|
+| Exit `4`: metilene3 not found | Build it with `make`; set `METILENE3_DIR` or pass `--metilene3-dir`. |
+| Exit `7`: differential-methylation not found | Install the skill at `skills/differential-methylation/`, set `EPIVAR_DM_DIR`, or pass `--dm-dir`. |
+| Exit `2`: no clinical panel | Pass `--panel`, reuse findings with `--skip-variants`, or use `--no-prioritizer`. |
+| Exit `3`: no replicates | Add replicates or explicitly opt into candidate-only output with `--exploratory`. |
+| Group IDs do not match matrix columns | Make `--groups` IDs exactly match the matrix headers (case-sensitive). |
+| Empty DMR table or evidence fields | Check methylation QC/report and upstream thresholds; the shortlist still includes every variant. |
+| Implausible distances or gene-only matches | Confirm all inputs use the same genome build; EpiVar cannot validate this. |
+| Structural variants are not prioritized | Expected: the prioritizer accepts genotype dictionaries, not SVs. SV rows remain in the shortlist with a reason. |
+| metilene3 build fails on macOS | Install the Xcode command-line tools with `xcode-select --install`, then retry. |
+| Windows | Run metilene3 under WSL with `gcc` and `make`; EpiVar and tests can run natively. |
+
+## Limitations
+
+- Statistical and clinical interpretation comes entirely from the upstream skills.
+- Exact gene-symbol matching can miss aliases and synonyms.
+- Only the first VCF sample is used; there is no phasing or multi-sample analysis.
+- The prioritizer uses VCF IDs, so a variant without a stable ID cannot be screened.
+- The genome build is recorded, not verified.
+- The demo's fallback DMR table is synthetic and hand-constructed, not metilene3 output.
+
+## References
+
+- [Corpas et al. 2021, Frontiers in Genetics 12:535123](https://doi.org/10.3389/fgene.2021.535123) — prioritization method via clinical-variant-prioritizer.
+- [Zhu et al., metilene3, Nature Communications 17:5848 (2026)](https://doi.org/10.1038/s41467-026-74931-y) — DMR calling via differential-methylation.
+
+ClawBio is a research tool. EpiVar and its demo use synthetic data only; never
+commit or upload real patient data.
