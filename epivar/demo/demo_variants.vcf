@@ -1,8 +1,0 @@
-##fileformat=VCFv4.2
-##source=epivar synthetic demo generator (make_demo_data.py, seed 11); no real data
-#CHROM	POS	ID	REF	ALT	QUAL	FILTER	INFO	FORMAT	SYNTH_SAMPLE
-chr22	13900	EPI_VAR_1	A	T	50	PASS	ANN=T|missense_variant|MODIFIER|GENE_A|GENE_A|transcript|T1|||||||	GT	0/1
-chr22	15600	EPI_VAR_2	C	G	50	PASS	ANN=G|intron_variant|MODIFIER|GENE_Z|GENE_Z|transcript|T1|||||||	GT	1/1
-chr22	40000	EPI_VAR_3	T	C	50	PASS	ANN=C|synonymous_variant|MODIFIER|GENE_A|GENE_A|transcript|T1|||||||	GT	0/1
-chr1	500	EPI_VAR_4	G	A	50	PASS	ANN=A|intron_variant|MODIFIER|GENE_X|GENE_X|transcript|T1|||||||	GT	0/1
-chr22	13800	EPI_SV_1	N	<DEL>	50	PASS	SVTYPE=DEL;END=14200;ANN=<DEL>|transcript_ablation|MODIFIER|GENE_A|GENE_A|transcript|T1|||||||	GT	0/1

@@ -1,2 +1,0 @@
-chr	start	end	length_cpgs	meandiffabs	fdr_kwt	genes
-chr22	13749	15500	71	0.5	0.01	GENE_A;GENE_B(near)
